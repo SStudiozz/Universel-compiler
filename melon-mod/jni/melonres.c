@@ -1,8 +1,7 @@
 /*
  * libmelonres
- * - Settings-only Res UI + 60 FPS lock
- * - Cheap giant tiers (cached)
- * - Fast trampolines (no hot mprotect)
+ * Off-screen throttle: HumanController.Update runs 1/6 when off camera
+ * FixedUpdate untouched (physics stays smooth)
  */
 #include <jni.h>
 #include <stdio.h>
@@ -33,11 +32,15 @@ static jmethodID g_set_settings_open;
 #define OFF_SET_BREAK_TORQUE    0x4448A70u
 #define OFF_GET_TRANSFORM       0x43E87B8u
 #define OFF_GET_LOSSY_SCALE     0x43F659Cu
+#define OFF_GET_POSITION        0x444CCF4u
+#define OFF_CAM_MAIN            0x43BA8FCu
+#define OFF_WORLD_TO_VIEWPORT   0x43BA588u
 #define OFF_SETTINGS_START      0x2229284u
 #define OFF_SETTINGS_ONDESTROY  0x2229D88u
 #define OFF_SETTINGS_INITUI     0x2229588u
 #define OFF_APPLY_FRAME_RATE    0x222ADE0u
 #define OFF_SET_TARGET_FPS      0x43B7674u
+#define OFF_HUMAN_UPDATE        0x21D0E98u
 
 #define BASE_LIMB_MUL 1.30f
 #define TALL_SCALE    1.25f
@@ -51,6 +54,9 @@ static jmethodID g_set_settings_open;
 #define INSN_FMOV_S8_75  0x1E2F1008u
 
 #define MUL_CACHE_N 32
+#define VIS_CACHE_N 64
+#define OFFSCREEN_EVERY 6
+#define VIS_MARGIN 0.15f
 
 typedef void (*ResizeBuffers_fn)(float, float);
 typedef void (*SetRenderScale_fn)(float);
@@ -60,6 +66,10 @@ typedef void (*VoidFn)(void);
 typedef void (*SetTargetFps_fn)(int value);
 typedef void *(*GetTransform_fn)(void *component);
 typedef void (*GetLossyScale_fn)(void *transform, float *out_xyz);
+typedef void (*GetPos_fn)(void *transform, float *out_xyz);
+typedef void *(*CamMain_fn)(void);
+/* IL2CPP Vector3 return via hidden sret pointer */
+typedef void (*WorldToVP_fn)(float *out_xyz, void *cam, float x, float y, float z);
 
 static float g_scale = 1.0f;
 static int g_lock60;
@@ -69,9 +79,14 @@ static int g_maps_ok;
 static int g_limb_hooks;
 static int g_settings_hooks;
 static int g_fps_hooks;
+static int g_lod_hooks;
+static unsigned g_frame;
 
 static GetTransform_fn g_get_tr;
 static GetLossyScale_fn g_get_ls;
+static GetPos_fn g_get_pos;
+static CamMain_fn g_cam_main;
+static WorldToVP_fn g_world_vp;
 static SetTargetFps_fn g_set_fps;
 
 static uint32_t *g_tramp_force;
@@ -80,10 +95,15 @@ static uint32_t *g_tramp_start;
 static uint32_t *g_tramp_destroy;
 static uint32_t *g_tramp_initui;
 static uint32_t *g_tramp_fps;
+static uint32_t *g_tramp_human_update;
 
 static void *g_mul_key[MUL_CACHE_N];
 static float g_mul_val[MUL_CACHE_N];
-static int g_mul_clock;
+
+static void *g_vis_key[VIS_CACHE_N];
+static unsigned char g_vis_on[VIS_CACHE_N];
+static unsigned g_vis_frame[VIS_CACHE_N];
+static unsigned g_tick[VIS_CACHE_N];
 
 static int parse_maps(void) {
     if (g_maps_ok) return 1;
@@ -96,8 +116,8 @@ static int parse_maps(void) {
         unsigned long start = 0, end = 0, offset = 0;
         if (sscanf(line, "%lx-%lx %*s %lx", &start, &end, &offset) != 3)
             continue;
-        if (OFF_SETTINGS_START >= offset &&
-            OFF_SETTINGS_START < offset + (end - start)) {
+        if (OFF_HUMAN_UPDATE >= offset &&
+            OFF_HUMAN_UPDATE < offset + (end - start)) {
             g_rx_start = (uintptr_t)start;
             g_rx_file_off = (uintptr_t)offset;
             g_maps_ok = 1;
@@ -146,10 +166,7 @@ static uint32_t *make_trampoline(void *func) {
 static void apply_target_fps(void) {
     if (!g_set_fps) g_set_fps = (SetTargetFps_fn)at_off(OFF_SET_TARGET_FPS);
     if (!g_set_fps) return;
-    if (g_lock60) {
-        g_set_fps(60);
-        LOGI("targetFrameRate=60");
-    }
+    if (g_lock60) g_set_fps(60);
 }
 
 static void notify_settings_open(int open) {
@@ -178,6 +195,69 @@ static void cache_jni(JNIEnv *env) {
     (*env)->DeleteLocalRef(env, local);
     g_set_settings_open = (*env)->GetStaticMethodID(env, g_overlay_class,
                             "setSettingsOpen", "(Z)V");
+}
+
+/* ---- off-screen throttle LOD ---- */
+static int compute_on_screen(void *component) {
+    if (!g_get_tr || !g_get_pos || !g_cam_main || !g_world_vp || !component)
+        return 1; /* fail open: always update */
+    void *cam = g_cam_main();
+    if (!cam) return 1;
+    void *tr = g_get_tr(component);
+    if (!tr) return 1;
+    float pos[4] = {0, 0, 0, 0};
+    g_get_pos(tr, pos);
+    float vp[4] = {0.5f, 0.5f, 0, 0};
+    g_world_vp(vp, cam, pos[0], pos[1], pos[2]);
+    if (vp[0] < -VIS_MARGIN || vp[0] > 1.0f + VIS_MARGIN) return 0;
+    if (vp[1] < -VIS_MARGIN || vp[1] > 1.0f + VIS_MARGIN) return 0;
+    return 1;
+}
+
+static int is_on_screen_cached(void *thiz) {
+    int slot = (int)(((uintptr_t)thiz >> 4) & (VIS_CACHE_N - 1));
+    if (g_vis_key[slot] == thiz && (g_frame - g_vis_frame[slot]) < 12u)
+        return g_vis_on[slot];
+    int on = compute_on_screen(thiz);
+    g_vis_key[slot] = thiz;
+    g_vis_on[slot] = (unsigned char)on;
+    g_vis_frame[slot] = g_frame;
+    return on;
+}
+
+static int should_run_update(void *thiz) {
+    g_frame++;
+    if (is_on_screen_cached(thiz))
+        return 1;
+    int slot = (int)(((uintptr_t)thiz >> 4) & (VIS_CACHE_N - 1));
+    g_tick[slot]++;
+    return (g_tick[slot] % OFFSCREEN_EVERY) == 0;
+}
+
+static void hooked_human_update(void *thiz) {
+    if (!should_run_update(thiz))
+        return;
+    if (g_tramp_human_update)
+        ((VoidThis_fn)g_tramp_human_update)(thiz);
+}
+
+static void install_lod_hooks(void) {
+    if (g_lod_hooks) return;
+    void *u = at_off(OFF_HUMAN_UPDATE);
+    if (!u) { LOGE("HumanController.Update resolve fail"); return; }
+    g_get_tr = (GetTransform_fn)at_off(OFF_GET_TRANSFORM);
+    g_get_pos = (GetPos_fn)at_off(OFF_GET_POSITION);
+    g_cam_main = (CamMain_fn)at_off(OFF_CAM_MAIN);
+    g_world_vp = (WorldToVP_fn)at_off(OFF_WORLD_TO_VIEWPORT);
+    g_tramp_human_update = make_trampoline(u);
+    if (!g_tramp_human_update) return;
+    if (mprotect_rwx(u, 16)) return;
+    write_abs_jump((uint32_t *)u, (void *)hooked_human_update);
+    __builtin___clear_cache((char *)u, (char *)u + 16);
+    memset(g_vis_key, 0, sizeof(g_vis_key));
+    memset(g_tick, 0, sizeof(g_tick));
+    g_lod_hooks = 1;
+    LOGI("LOD throttle: HumanController.Update offscreen 1/%d", OFFSCREEN_EVERY);
 }
 
 static void hooked_settings_start(void *thiz) {
@@ -222,14 +302,13 @@ static void install_fps_hooks(void) {
     if (g_fps_hooks) return;
     void *f = at_off(OFF_APPLY_FRAME_RATE);
     g_set_fps = (SetTargetFps_fn)at_off(OFF_SET_TARGET_FPS);
-    if (!f || !g_set_fps) { LOGE("fps resolve fail"); return; }
+    if (!f || !g_set_fps) return;
     g_tramp_fps = make_trampoline(f);
     if (!g_tramp_fps) return;
     if (mprotect_rwx(f, 16)) return;
     write_abs_jump((uint32_t *)f, (void *)hooked_apply_fps);
     __builtin___clear_cache((char *)f, (char *)f + 16);
     g_fps_hooks = 1;
-    LOGI("ApplyFrameRateSettings hooked");
     apply_target_fps();
 }
 
@@ -285,7 +364,6 @@ static float limb_strength_mul(void *joint) {
     float mul = compute_mul_from_scale(sample_joint_scale(joint));
     g_mul_key[slot] = joint;
     g_mul_val[slot] = mul;
-    g_mul_clock++;
     return mul;
 }
 
@@ -336,11 +414,7 @@ Java_com_studio27_melonmod_MelonResOverlay_nativeSetLock60(JNIEnv *env, jclass c
 #if defined(__aarch64__)
     g_lock60 = on ? 1 : 0;
     apply_target_fps();
-    if (!on && g_set_fps) {
-        /* yield to game default after unlock; ApplyFrameRateSettings will fix 30 mode */
-        g_set_fps(-1);
-        LOGI("targetFrameRate=-1 (unlocked)");
-    }
+    if (!on && g_set_fps) g_set_fps(-1);
 #else
     (void)on;
 #endif
@@ -354,6 +428,7 @@ Java_com_studio27_melonmod_MelonResOverlay_nativeInitLimbs(JNIEnv *env, jclass c
     install_limb_hooks();
     install_settings_hooks();
     install_fps_hooks();
+    install_lod_hooks();
     patch_crtd(1.0f);
 #else
     (void)env;
@@ -364,7 +439,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)reserved;
     g_vm = vm;
 #if defined(__aarch64__)
-    LOGI("libmelonres fps60+cache");
+    LOGI("libmelonres lod-throttle");
 #else
     LOGI("libmelonres armv7 stub");
 #endif
