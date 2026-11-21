@@ -2,7 +2,6 @@
  * libmelonres
  * Off-screen throttle (not freeze):
  *   HumanController.Update -> 1/6 when off camera
- *   PlayParticle / HitBloodPuff skipped off-screen
  * FixedUpdate left alone (ragdoll physics stays smooth)
  */
 #include <jni.h>
@@ -43,8 +42,6 @@ static jmethodID g_set_settings_open;
 #define OFF_APPLY_FRAME_RATE    0x222ADE0u
 #define OFF_SET_TARGET_FPS      0x43B7674u
 #define OFF_HUMAN_UPDATE        0x21D0E98u
-#define OFF_PLAY_PARTICLE       0x21D3E6Cu
-#define OFF_HIT_BLOOD_PUFF      0x21D3FE8u
 
 #define BASE_LIMB_MUL 1.30f
 #define TALL_SCALE    1.25f
@@ -74,8 +71,6 @@ typedef void (*GetLossyScale_fn)(void *transform, float *out_xyz);
 typedef void (*GetPosInj_fn)(void *transform, float *out_xyz);
 typedef void *(*CamMain_fn)(void);
 typedef void (*W2VInj_fn)(void *cam, float *pos, int eye, float *out_vp);
-typedef void *(*PlayParticle_fn)(void *thiz, void *prefab, float px, float py, float pz, float qx, float qy, float qz, float qw);
-typedef void (*HitBlood_fn)(void *thiz, float px, float py, float pz, float damage, float qx, float qy, float qz, float qw);
 
 static float g_scale = 1.0f;
 static int g_lock60;
@@ -101,8 +96,6 @@ static uint32_t *g_tramp_destroy;
 static uint32_t *g_tramp_initui;
 static uint32_t *g_tramp_fps;
 static uint32_t *g_tramp_human_update;
-static uint32_t *g_tramp_play_particle;
-static uint32_t *g_tramp_hit_blood;
 
 static void *g_mul_key[MUL_CACHE_N];
 static float g_mul_val[MUL_CACHE_N];
@@ -204,7 +197,6 @@ static void cache_jni(JNIEnv *env) {
                             "setSettingsOpen", "(Z)V");
 }
 
-/* ---- off-screen throttle ---- */
 static int compute_on_screen(void *component) {
     if (!g_get_tr || !g_get_pos || !g_cam_main || !g_w2v || !component)
         return 1;
@@ -215,7 +207,6 @@ static int compute_on_screen(void *component) {
     float pos[4] = {0, 0, 0, 0};
     float vp[4] = {0.5f, 0.5f, 1.0f, 0};
     g_get_pos(tr, pos);
-    /* eye = MonoOrStereoscopicEye.Mono == 2 in many Unity versions; injected uses enum */
     g_w2v(cam, pos, 2, vp);
     if (vp[0] < -VIS_MARGIN || vp[0] > 1.0f + VIS_MARGIN) return 0;
     if (vp[1] < -VIS_MARGIN || vp[1] > 1.0f + VIS_MARGIN) return 0;
@@ -250,29 +241,9 @@ static void hooked_human_update(void *thiz) {
         ((VoidThis_fn)g_tramp_human_update)(thiz);
 }
 
-/* Particle / blood: skip entirely when off-screen (not just throttle) */
-static void *hooked_play_particle(void *thiz, void *prefab,
-        float px, float py, float pz, float qx, float qy, float qz, float qw) {
-    if (!is_on_screen_cached(thiz))
-        return NULL;
-    if (!g_tramp_play_particle) return NULL;
-    return ((PlayParticle_fn)g_tramp_play_particle)(thiz, prefab, px, py, pz, qx, qy, qz, qw);
-}
-
-static void hooked_hit_blood(void *thiz,
-        float px, float py, float pz, float damage,
-        float qx, float qy, float qz, float qw) {
-    if (!is_on_screen_cached(thiz))
-        return;
-    if (g_tramp_hit_blood)
-        ((HitBlood_fn)g_tramp_hit_blood)(thiz, px, py, pz, damage, qx, qy, qz, qw);
-}
-
 static void install_lod_hooks(void) {
     if (g_lod_hooks) return;
     void *u = at_off(OFF_HUMAN_UPDATE);
-    void *pp = at_off(OFF_PLAY_PARTICLE);
-    void *hb = at_off(OFF_HIT_BLOOD_PUFF);
     if (!u) { LOGE("HumanController.Update resolve fail"); return; }
 
     g_get_tr = (GetTransform_fn)at_off(OFF_GET_TRANSFORM);
@@ -286,25 +257,10 @@ static void install_lod_hooks(void) {
     write_abs_jump((uint32_t *)u, (void *)hooked_human_update);
     __builtin___clear_cache((char *)u, (char *)u + 16);
 
-    if (pp) {
-        g_tramp_play_particle = make_trampoline(pp);
-        if (g_tramp_play_particle && mprotect_rwx(pp, 16) == 0) {
-            write_abs_jump((uint32_t *)pp, (void *)hooked_play_particle);
-            __builtin___clear_cache((char *)pp, (char *)pp + 16);
-        }
-    }
-    if (hb) {
-        g_tramp_hit_blood = make_trampoline(hb);
-        if (g_tramp_hit_blood && mprotect_rwx(hb, 16) == 0) {
-            write_abs_jump((uint32_t *)hb, (void *)hooked_hit_blood);
-            __builtin___clear_cache((char *)hb, (char *)hb + 16);
-        }
-    }
-
     memset(g_vis_key, 0, sizeof(g_vis_key));
     memset(g_tick, 0, sizeof(g_tick));
     g_lod_hooks = 1;
-    LOGI("LOD: Update 1/%d offscreen + particle skip", OFFSCREEN_EVERY);
+    LOGI("LOD: HumanController.Update offscreen 1/%d", OFFSCREEN_EVERY);
 }
 
 static void hooked_settings_start(void *thiz) {
@@ -486,7 +442,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)reserved;
     g_vm = vm;
 #if defined(__aarch64__)
-    LOGI("libmelonres lod-throttle-v2");
+    LOGI("libmelonres lod-throttle-update");
 #else
     LOGI("libmelonres armv7 stub");
 #endif
