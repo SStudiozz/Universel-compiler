@@ -1,7 +1,9 @@
 /*
  * libmelonres
- * Off-screen throttle: HumanController.Update runs 1/6 when off camera
- * FixedUpdate untouched (physics stays smooth)
+ * Off-screen throttle (not freeze):
+ *   HumanController.Update -> 1/6 when off camera
+ *   PlayParticle / HitBloodPuff skipped off-screen
+ * FixedUpdate left alone (ragdoll physics stays smooth)
  */
 #include <jni.h>
 #include <stdio.h>
@@ -32,15 +34,17 @@ static jmethodID g_set_settings_open;
 #define OFF_SET_BREAK_TORQUE    0x4448A70u
 #define OFF_GET_TRANSFORM       0x43E87B8u
 #define OFF_GET_LOSSY_SCALE     0x43F659Cu
-#define OFF_GET_POSITION        0x444CCF4u
+#define OFF_GET_POS_INJECTED    0x43F4B04u
 #define OFF_CAM_MAIN            0x43BA8FCu
-#define OFF_WORLD_TO_VIEWPORT   0x43BA588u
+#define OFF_W2V_INJECTED        0x43BA38Cu
 #define OFF_SETTINGS_START      0x2229284u
 #define OFF_SETTINGS_ONDESTROY  0x2229D88u
 #define OFF_SETTINGS_INITUI     0x2229588u
 #define OFF_APPLY_FRAME_RATE    0x222ADE0u
 #define OFF_SET_TARGET_FPS      0x43B7674u
 #define OFF_HUMAN_UPDATE        0x21D0E98u
+#define OFF_PLAY_PARTICLE       0x21D3E6Cu
+#define OFF_HIT_BLOOD_PUFF      0x21D3FE8u
 
 #define BASE_LIMB_MUL 1.30f
 #define TALL_SCALE    1.25f
@@ -56,7 +60,8 @@ static jmethodID g_set_settings_open;
 #define MUL_CACHE_N 32
 #define VIS_CACHE_N 64
 #define OFFSCREEN_EVERY 6
-#define VIS_MARGIN 0.15f
+#define VIS_REFRESH_TICKS 24
+#define VIS_MARGIN 0.20f
 
 typedef void (*ResizeBuffers_fn)(float, float);
 typedef void (*SetRenderScale_fn)(float);
@@ -66,10 +71,11 @@ typedef void (*VoidFn)(void);
 typedef void (*SetTargetFps_fn)(int value);
 typedef void *(*GetTransform_fn)(void *component);
 typedef void (*GetLossyScale_fn)(void *transform, float *out_xyz);
-typedef void (*GetPos_fn)(void *transform, float *out_xyz);
+typedef void (*GetPosInj_fn)(void *transform, float *out_xyz);
 typedef void *(*CamMain_fn)(void);
-/* IL2CPP Vector3 return via hidden sret pointer */
-typedef void (*WorldToVP_fn)(float *out_xyz, void *cam, float x, float y, float z);
+typedef void (*W2VInj_fn)(void *cam, float *pos, int eye, float *out_vp);
+typedef void *(*PlayParticle_fn)(void *thiz, void *prefab, float px, float py, float pz, float qx, float qy, float qz, float qw);
+typedef void (*HitBlood_fn)(void *thiz, float px, float py, float pz, float damage, float qx, float qy, float qz, float qw);
 
 static float g_scale = 1.0f;
 static int g_lock60;
@@ -80,13 +86,12 @@ static int g_limb_hooks;
 static int g_settings_hooks;
 static int g_fps_hooks;
 static int g_lod_hooks;
-static unsigned g_frame;
 
 static GetTransform_fn g_get_tr;
 static GetLossyScale_fn g_get_ls;
-static GetPos_fn g_get_pos;
+static GetPosInj_fn g_get_pos;
 static CamMain_fn g_cam_main;
-static WorldToVP_fn g_world_vp;
+static W2VInj_fn g_w2v;
 static SetTargetFps_fn g_set_fps;
 
 static uint32_t *g_tramp_force;
@@ -96,14 +101,16 @@ static uint32_t *g_tramp_destroy;
 static uint32_t *g_tramp_initui;
 static uint32_t *g_tramp_fps;
 static uint32_t *g_tramp_human_update;
+static uint32_t *g_tramp_play_particle;
+static uint32_t *g_tramp_hit_blood;
 
 static void *g_mul_key[MUL_CACHE_N];
 static float g_mul_val[MUL_CACHE_N];
 
 static void *g_vis_key[VIS_CACHE_N];
 static unsigned char g_vis_on[VIS_CACHE_N];
-static unsigned g_vis_frame[VIS_CACHE_N];
-static unsigned g_tick[VIS_CACHE_N];
+static unsigned short g_vis_age[VIS_CACHE_N];
+static unsigned short g_tick[VIS_CACHE_N];
 
 static int parse_maps(void) {
     if (g_maps_ok) return 1;
@@ -197,18 +204,19 @@ static void cache_jni(JNIEnv *env) {
                             "setSettingsOpen", "(Z)V");
 }
 
-/* ---- off-screen throttle LOD ---- */
+/* ---- off-screen throttle ---- */
 static int compute_on_screen(void *component) {
-    if (!g_get_tr || !g_get_pos || !g_cam_main || !g_world_vp || !component)
-        return 1; /* fail open: always update */
+    if (!g_get_tr || !g_get_pos || !g_cam_main || !g_w2v || !component)
+        return 1;
     void *cam = g_cam_main();
     if (!cam) return 1;
     void *tr = g_get_tr(component);
     if (!tr) return 1;
     float pos[4] = {0, 0, 0, 0};
+    float vp[4] = {0.5f, 0.5f, 1.0f, 0};
     g_get_pos(tr, pos);
-    float vp[4] = {0.5f, 0.5f, 0, 0};
-    g_world_vp(vp, cam, pos[0], pos[1], pos[2]);
+    /* eye = MonoOrStereoscopicEye.Mono == 2 in many Unity versions; injected uses enum */
+    g_w2v(cam, pos, 2, vp);
     if (vp[0] < -VIS_MARGIN || vp[0] > 1.0f + VIS_MARGIN) return 0;
     if (vp[1] < -VIS_MARGIN || vp[1] > 1.0f + VIS_MARGIN) return 0;
     return 1;
@@ -216,17 +224,18 @@ static int compute_on_screen(void *component) {
 
 static int is_on_screen_cached(void *thiz) {
     int slot = (int)(((uintptr_t)thiz >> 4) & (VIS_CACHE_N - 1));
-    if (g_vis_key[slot] == thiz && (g_frame - g_vis_frame[slot]) < 12u)
+    if (g_vis_key[slot] == thiz && g_vis_age[slot] < VIS_REFRESH_TICKS) {
+        g_vis_age[slot]++;
         return g_vis_on[slot];
+    }
     int on = compute_on_screen(thiz);
     g_vis_key[slot] = thiz;
     g_vis_on[slot] = (unsigned char)on;
-    g_vis_frame[slot] = g_frame;
+    g_vis_age[slot] = 0;
     return on;
 }
 
 static int should_run_update(void *thiz) {
-    g_frame++;
     if (is_on_screen_cached(thiz))
         return 1;
     int slot = (int)(((uintptr_t)thiz >> 4) & (VIS_CACHE_N - 1));
@@ -241,23 +250,61 @@ static void hooked_human_update(void *thiz) {
         ((VoidThis_fn)g_tramp_human_update)(thiz);
 }
 
+/* Particle / blood: skip entirely when off-screen (not just throttle) */
+static void *hooked_play_particle(void *thiz, void *prefab,
+        float px, float py, float pz, float qx, float qy, float qz, float qw) {
+    if (!is_on_screen_cached(thiz))
+        return NULL;
+    if (!g_tramp_play_particle) return NULL;
+    return ((PlayParticle_fn)g_tramp_play_particle)(thiz, prefab, px, py, pz, qx, qy, qz, qw);
+}
+
+static void hooked_hit_blood(void *thiz,
+        float px, float py, float pz, float damage,
+        float qx, float qy, float qz, float qw) {
+    if (!is_on_screen_cached(thiz))
+        return;
+    if (g_tramp_hit_blood)
+        ((HitBlood_fn)g_tramp_hit_blood)(thiz, px, py, pz, damage, qx, qy, qz, qw);
+}
+
 static void install_lod_hooks(void) {
     if (g_lod_hooks) return;
     void *u = at_off(OFF_HUMAN_UPDATE);
+    void *pp = at_off(OFF_PLAY_PARTICLE);
+    void *hb = at_off(OFF_HIT_BLOOD_PUFF);
     if (!u) { LOGE("HumanController.Update resolve fail"); return; }
+
     g_get_tr = (GetTransform_fn)at_off(OFF_GET_TRANSFORM);
-    g_get_pos = (GetPos_fn)at_off(OFF_GET_POSITION);
+    g_get_pos = (GetPosInj_fn)at_off(OFF_GET_POS_INJECTED);
     g_cam_main = (CamMain_fn)at_off(OFF_CAM_MAIN);
-    g_world_vp = (WorldToVP_fn)at_off(OFF_WORLD_TO_VIEWPORT);
+    g_w2v = (W2VInj_fn)at_off(OFF_W2V_INJECTED);
+
     g_tramp_human_update = make_trampoline(u);
     if (!g_tramp_human_update) return;
     if (mprotect_rwx(u, 16)) return;
     write_abs_jump((uint32_t *)u, (void *)hooked_human_update);
     __builtin___clear_cache((char *)u, (char *)u + 16);
+
+    if (pp) {
+        g_tramp_play_particle = make_trampoline(pp);
+        if (g_tramp_play_particle && mprotect_rwx(pp, 16) == 0) {
+            write_abs_jump((uint32_t *)pp, (void *)hooked_play_particle);
+            __builtin___clear_cache((char *)pp, (char *)pp + 16);
+        }
+    }
+    if (hb) {
+        g_tramp_hit_blood = make_trampoline(hb);
+        if (g_tramp_hit_blood && mprotect_rwx(hb, 16) == 0) {
+            write_abs_jump((uint32_t *)hb, (void *)hooked_hit_blood);
+            __builtin___clear_cache((char *)hb, (char *)hb + 16);
+        }
+    }
+
     memset(g_vis_key, 0, sizeof(g_vis_key));
     memset(g_tick, 0, sizeof(g_tick));
     g_lod_hooks = 1;
-    LOGI("LOD throttle: HumanController.Update offscreen 1/%d", OFFSCREEN_EVERY);
+    LOGI("LOD: Update 1/%d offscreen + particle skip", OFFSCREEN_EVERY);
 }
 
 static void hooked_settings_start(void *thiz) {
@@ -439,7 +486,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)reserved;
     g_vm = vm;
 #if defined(__aarch64__)
-    LOGI("libmelonres lod-throttle");
+    LOGI("libmelonres lod-throttle-v2");
 #else
     LOGI("libmelonres armv7 stub");
 #endif
