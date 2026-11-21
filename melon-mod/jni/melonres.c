@@ -1,7 +1,8 @@
 /*
  * libmelonres
  * Off-screen throttle (not freeze):
- *   HumanController.Update -> 1/6 when off camera
+ *   HumanController.Update / SlowUpdate -> every 5 frames when off camera
+ *   Cached: visibility, transform, camera
  * FixedUpdate left alone (ragdoll physics stays smooth)
  */
 #include <jni.h>
@@ -42,6 +43,7 @@ static jmethodID g_set_settings_open;
 #define OFF_APPLY_FRAME_RATE    0x222ADE0u
 #define OFF_SET_TARGET_FPS      0x43B7674u
 #define OFF_HUMAN_UPDATE        0x21D0E98u
+#define OFF_HUMAN_SLOW_UPDATE   0x21CEA9Cu
 
 #define BASE_LIMB_MUL 1.30f
 #define TALL_SCALE    1.25f
@@ -55,9 +57,10 @@ static jmethodID g_set_settings_open;
 #define INSN_FMOV_S8_75  0x1E2F1008u
 
 #define MUL_CACHE_N 32
-#define VIS_CACHE_N 64
-#define OFFSCREEN_EVERY 6
-#define VIS_REFRESH_TICKS 24
+#define LOD_CACHE_N 64
+#define OFFSCREEN_EVERY 5
+#define VIS_REFRESH_TICKS 20
+#define CAM_CACHE_TICKS 30
 #define VIS_MARGIN 0.20f
 
 typedef void (*ResizeBuffers_fn)(float, float);
@@ -71,6 +74,16 @@ typedef void (*GetLossyScale_fn)(void *transform, float *out_xyz);
 typedef void (*GetPosInj_fn)(void *transform, float *out_xyz);
 typedef void *(*CamMain_fn)(void);
 typedef void (*W2VInj_fn)(void *cam, float *pos, int eye, float *out_vp);
+
+/* Per-object LOD cache entry (identity/config style — not simulation state) */
+typedef struct {
+    void *hc;           /* HumanController* */
+    void *tr;           /* Transform* cached */
+    unsigned short tick; /* frame delay counter */
+    unsigned short age;  /* vis refresh age */
+    unsigned char on;    /* on-screen flag */
+    unsigned char valid;
+} LodEntry;
 
 static float g_scale = 1.0f;
 static int g_lock60;
@@ -96,14 +109,14 @@ static uint32_t *g_tramp_destroy;
 static uint32_t *g_tramp_initui;
 static uint32_t *g_tramp_fps;
 static uint32_t *g_tramp_human_update;
+static uint32_t *g_tramp_human_slow;
 
 static void *g_mul_key[MUL_CACHE_N];
 static float g_mul_val[MUL_CACHE_N];
 
-static void *g_vis_key[VIS_CACHE_N];
-static unsigned char g_vis_on[VIS_CACHE_N];
-static unsigned short g_vis_age[VIS_CACHE_N];
-static unsigned short g_tick[VIS_CACHE_N];
+static LodEntry g_lod[LOD_CACHE_N];
+static void *g_cam_cached;
+static unsigned short g_cam_age;
 
 static int parse_maps(void) {
     if (g_maps_ok) return 1;
@@ -197,53 +210,88 @@ static void cache_jni(JNIEnv *env) {
                             "setSettingsOpen", "(Z)V");
 }
 
-static int compute_on_screen(void *component) {
-    if (!g_get_tr || !g_get_pos || !g_cam_main || !g_w2v || !component)
+/* ---- LOD cache helpers ---- */
+static LodEntry *lod_entry(void *hc) {
+    int slot = (int)(((uintptr_t)hc >> 4) & (LOD_CACHE_N - 1));
+    LodEntry *e = &g_lod[slot];
+    if (e->hc != hc || !e->valid) {
+        e->hc = hc;
+        e->tr = NULL;
+        e->tick = 0;
+        e->age = VIS_REFRESH_TICKS; /* force refresh */
+        e->on = 1;
+        e->valid = 1;
+    }
+    return e;
+}
+
+static void *cached_cam(void) {
+    if (g_cam_cached && g_cam_age < CAM_CACHE_TICKS) {
+        g_cam_age++;
+        return g_cam_cached;
+    }
+    if (!g_cam_main) return NULL;
+    g_cam_cached = g_cam_main();
+    g_cam_age = 0;
+    return g_cam_cached;
+}
+
+static int compute_on_screen_entry(LodEntry *e) {
+    if (!g_get_tr || !g_get_pos || !g_w2v || !e || !e->hc)
         return 1;
-    void *cam = g_cam_main();
+    void *cam = cached_cam();
     if (!cam) return 1;
-    void *tr = g_get_tr(component);
-    if (!tr) return 1;
+    if (!e->tr) {
+        e->tr = g_get_tr(e->hc);
+        if (!e->tr) return 1;
+    }
     float pos[4] = {0, 0, 0, 0};
     float vp[4] = {0.5f, 0.5f, 1.0f, 0};
-    g_get_pos(tr, pos);
+    g_get_pos(e->tr, pos);
     g_w2v(cam, pos, 2, vp);
     if (vp[0] < -VIS_MARGIN || vp[0] > 1.0f + VIS_MARGIN) return 0;
     if (vp[1] < -VIS_MARGIN || vp[1] > 1.0f + VIS_MARGIN) return 0;
     return 1;
 }
 
-static int is_on_screen_cached(void *thiz) {
-    int slot = (int)(((uintptr_t)thiz >> 4) & (VIS_CACHE_N - 1));
-    if (g_vis_key[slot] == thiz && g_vis_age[slot] < VIS_REFRESH_TICKS) {
-        g_vis_age[slot]++;
-        return g_vis_on[slot];
+/* Returns 1 if this call should run the real Update */
+static int should_run_throttled(void *thiz) {
+    LodEntry *e = lod_entry(thiz);
+    if (e->age >= VIS_REFRESH_TICKS) {
+        e->on = (unsigned char)compute_on_screen_entry(e);
+        e->age = 0;
+    } else {
+        e->age++;
     }
-    int on = compute_on_screen(thiz);
-    g_vis_key[slot] = thiz;
-    g_vis_on[slot] = (unsigned char)on;
-    g_vis_age[slot] = 0;
-    return on;
-}
-
-static int should_run_update(void *thiz) {
-    if (is_on_screen_cached(thiz))
+    if (e->on)
         return 1;
-    int slot = (int)(((uintptr_t)thiz >> 4) & (VIS_CACHE_N - 1));
-    g_tick[slot]++;
-    return (g_tick[slot] % OFFSCREEN_EVERY) == 0;
+    /* Off-screen: frame delay — run 1 of every OFFSCREEN_EVERY calls */
+    e->tick++;
+    if (e->tick >= OFFSCREEN_EVERY) {
+        e->tick = 0;
+        return 1;
+    }
+    return 0;
 }
 
 static void hooked_human_update(void *thiz) {
-    if (!should_run_update(thiz))
+    if (!should_run_throttled(thiz))
         return;
     if (g_tramp_human_update)
         ((VoidThis_fn)g_tramp_human_update)(thiz);
 }
 
+static void hooked_human_slow(void *thiz) {
+    if (!should_run_throttled(thiz))
+        return;
+    if (g_tramp_human_slow)
+        ((VoidThis_fn)g_tramp_human_slow)(thiz);
+}
+
 static void install_lod_hooks(void) {
     if (g_lod_hooks) return;
     void *u = at_off(OFF_HUMAN_UPDATE);
+    void *s = at_off(OFF_HUMAN_SLOW_UPDATE);
     if (!u) { LOGE("HumanController.Update resolve fail"); return; }
 
     g_get_tr = (GetTransform_fn)at_off(OFF_GET_TRANSFORM);
@@ -257,10 +305,19 @@ static void install_lod_hooks(void) {
     write_abs_jump((uint32_t *)u, (void *)hooked_human_update);
     __builtin___clear_cache((char *)u, (char *)u + 16);
 
-    memset(g_vis_key, 0, sizeof(g_vis_key));
-    memset(g_tick, 0, sizeof(g_tick));
+    if (s) {
+        g_tramp_human_slow = make_trampoline(s);
+        if (g_tramp_human_slow && mprotect_rwx(s, 16) == 0) {
+            write_abs_jump((uint32_t *)s, (void *)hooked_human_slow);
+            __builtin___clear_cache((char *)s, (char *)s + 16);
+        }
+    }
+
+    memset(g_lod, 0, sizeof(g_lod));
+    g_cam_cached = NULL;
+    g_cam_age = CAM_CACHE_TICKS;
     g_lod_hooks = 1;
-    LOGI("LOD: HumanController.Update offscreen 1/%d", OFFSCREEN_EVERY);
+    LOGI("LOD: Update+SlowUpdate every %d frames offscreen + cache", OFFSCREEN_EVERY);
 }
 
 static void hooked_settings_start(void *thiz) {
@@ -442,7 +499,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)reserved;
     g_vm = vm;
 #if defined(__aarch64__)
-    LOGI("libmelonres lod-throttle-update");
+    LOGI("libmelonres lod-every5-cache");
 #else
     LOGI("libmelonres armv7 stub");
 #endif
