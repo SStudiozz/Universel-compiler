@@ -3,7 +3,7 @@
 .source "MelonResOverlay.java"
 .implements Ljava/lang/Runnable;
 
-.field private final synthetic val$open:Z
+.field final synthetic val$open:Z
 
 .method constructor <init>(Z)V
     .registers 2
