@@ -23,6 +23,20 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+
+      - name: Restore native + apply shake sound patch
+        run: |
+          set -euo pipefail
+          if ! grep -q "install_lod_hooks" melon-mod/jni/melonres.c 2>/dev/null; then
+            echo "Restoring melonres.c base"
+            curl -fsSL -o melon-mod/jni/melonres.c \
+              "https://raw.githubusercontent.com/SStudiozz/Universel-compiler/05b60b4d3e55bb373418c0f5e06099bc687aa5ea/melon-mod/jni/melonres.c"
+          fi
+          if [ -f melon-mod/jni/shake_sound.patch ]; then
+            patch -p1 < melon-mod/jni/shake_sound.patch || true
+          fi
+          grep -n "install_shake_sound_hook\|OFF_SET_SHAKE\|playShakeHit" melon-mod/jni/melonres.c | head || true
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -55,9 +69,9 @@ jobs:
           if [ -n "$URL" ]; then
             wget -q -O original.apk "$URL" || curl -L --fail -o original.apk "$URL"
           elif [ -n "$FID" ]; then
-            gdown --fuzzy "https://drive.google.com/uc?id=${FID}" -O original.apk \
-              || gdown "$FID" -O original.apk \
-              || gdown "https://drive.google.com/file/d/${FID}/view" -O original.apk
+            gdown --id "$FID" -O original.apk \
+              || gdown "https://drive.google.com/uc?id=${FID}&export=download" -O original.apk \
+              || gdown "$FID" -O original.apk
           else
             echo "Need drive_file_id or apk_url"; exit 1
           fi
@@ -100,7 +114,14 @@ jobs:
           cp melon-mod/smali/com/studio27/melonmod/MelonResOverlay\$3.smali decoded/smali/com/studio27/melonmod/
           cp melon-mod/smali/com/studio27/melonmod/MelonResOverlay\$4.smali decoded/smali/com/studio27/melonmod/
           python3 melon-mod/hook_fps_activity.py
-          echo "DocumentsProvider + ResOverlay installed"
+          mkdir -p decoded/assets/melonmod
+          if [ -f melon-mod/assets/shake_hit.mp3.b64 ]; then
+            base64 -d melon-mod/assets/shake_hit.mp3.b64 > decoded/assets/melonmod/shake_hit.mp3
+          elif [ -f melon-mod/assets/shake_hit.mp3 ]; then
+            cp melon-mod/assets/shake_hit.mp3 decoded/assets/melonmod/shake_hit.mp3
+          fi
+          ls -la decoded/assets/melonmod/ || true
+          echo "DocumentsProvider + ResOverlay + shake sound installed"
 
       - name: Inject provider manifest
         run: |
