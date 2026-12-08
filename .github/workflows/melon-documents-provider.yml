@@ -106,6 +106,7 @@ jobs:
       - name: Install smali mods
         run: |
           set -euo pipefail
+          python3 melon-mod/scripts/fix_overlay_ui.py
           mkdir -p decoded/smali/com/studio27/melonmod
           cp melon-mod/smali/com/studio27/melonmod/MelonDocumentsProvider.smali decoded/smali/com/studio27/melonmod/
           cp melon-mod/smali/com/studio27/melonmod/MelonResOverlay.smali decoded/smali/com/studio27/melonmod/
@@ -115,11 +116,10 @@ jobs:
           cp melon-mod/smali/com/studio27/melonmod/MelonResOverlay\$4.smali decoded/smali/com/studio27/melonmod/
           python3 melon-mod/hook_fps_activity.py
           mkdir -p decoded/assets/melonmod
-          if [ -f melon-mod/assets/shake_hit.mp3.b64 ]; then
-            base64 -d melon-mod/assets/shake_hit.mp3.b64 > decoded/assets/melonmod/shake_hit.mp3
-          elif [ -f melon-mod/assets/shake_hit.mp3 ]; then
-            cp melon-mod/assets/shake_hit.mp3 decoded/assets/melonmod/shake_hit.mp3
-          fi
+          # impact sound for camera shake
+          gdown --id 1RdTn6jtwgl0ZMJ3W9XmsOQpZJsC3eaeT -O decoded/assets/melonmod/shake_hit.mp3 \
+            || gdown "https://drive.google.com/uc?id=1RdTn6jtwgl0ZMJ3W9XmsOQpZJsC3eaeT&export=download" -O decoded/assets/melonmod/shake_hit.mp3 \
+            || true
           ls -la decoded/assets/melonmod/ || true
           echo "DocumentsProvider + ResOverlay + shake sound installed"
 
