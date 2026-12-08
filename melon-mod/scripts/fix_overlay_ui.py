@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Ensure MelonResOverlay is settings-only (hidden until PauseWindow settings opens)."""
+"""Settings-only Res UI: start GONE, poll nativeIsUiOpen, show/hide on pause."""
 from pathlib import Path
 import re
 
 p = Path('melon-mod/smali/com/studio27/melonmod/MelonResOverlay.smali')
 t = p.read_text()
 
-# Force install() to start GONE (undo always-visible)
 t2, n = re.subn(
     r'(invoke-virtual \{v0, v1\}, Landroid/widget/LinearLayout;->setOrientation\(I\)V\n\s*)const/4 v1, 0x0\n(\s*invoke-virtual \{v0, v1\}, Landroid/widget/LinearLayout;->setVisibility\(I\)V)',
     r'\1const/16 v1, 0x8\n\2',
@@ -15,75 +14,26 @@ t2, n = re.subn(
 )
 if n:
     t = t2
-    print('install visibility forced GONE (settings-only)')
+    print('install GONE')
 else:
-    print('install visibility ok or already GONE')
+    print('install visibility ok')
 
-# Ensure togglePanel requires settingsOpen
-toggle_body_start = t.find('.method public static togglePanel()V')
-if toggle_body_start >= 0:
-    toggle_end = t.find('.end method', toggle_body_start)
-    body = t[toggle_body_start:toggle_end]
-    if 'settingsOpen:Z' not in body:
-        old = (
-            '.method public static togglePanel()V\n'
-            '    .registers 3\n'
-            '    sget-object v0, Lcom/studio27/melonmod/MelonResOverlay;->panel:Landroid/widget/LinearLayout;'
-        )
-        new = (
-            '.method public static togglePanel()V\n'
-            '    .registers 3\n'
-            '    sget-boolean v0, Lcom/studio27/melonmod/MelonResOverlay;->settingsOpen:Z\n'
-            '    if-nez v0, :done\n'
-            '    sget-object v0, Lcom/studio27/melonmod/MelonResOverlay;->panel:Landroid/widget/LinearLayout;'
-        )
-        if old in body:
-            t = t[:toggle_body_start] + body.replace(old, new, 1) + t[toggle_end:]
-            print('restored settingsOpen gate on togglePanel')
-        else:
-            print('WARN: togglePanel pattern not found for gate')
-    else:
-        print('togglePanel already gated')
+if 'nativeIsUiOpen' not in t:
+    t = t.replace(
+        '.method public static native nativeSetLock60(Z)V\n.end method\n',
+        '.method public static native nativeSetLock60(Z)V\n.end method\n\n.method public static native nativeIsUiOpen()Z\n.end method\n',
+        1,
+    )
+    print('added nativeIsUiOpen')
 
-# Restore full hide when settings closes (overlay GONE)
-keep = (
-    '    :hide\n'
-    '    # keep tab visible; only collapse panel\n'
-    '    sget-object v0, Lcom/studio27/melonmod/MelonResOverlay;->panel:Landroid/widget/LinearLayout;\n'
-    '    if-eqz v0, :done\n'
-    '    const/16 v1, 0x8\n'
-    '    invoke-virtual {v0, v1}, Landroid/widget/LinearLayout;->setVisibility(I)V\n'
-    '    const/4 v0, 0x0\n'
-    '    sput-boolean v0, Lcom/studio27/melonmod/MelonResOverlay;->expanded:Z'
-)
-full_hide = (
-    '    :hide\n'
-    '    const/16 v1, 0x8\n'
-    '    invoke-virtual {v0, v1}, Landroid/widget/LinearLayout;->setVisibility(I)V\n'
-    '    const/4 v0, 0x0\n'
-    '    sput-boolean v0, Lcom/studio27/melonmod/MelonResOverlay;->expanded:Z\n'
-    '    sget-object v0, Lcom/studio27/melonmod/MelonResOverlay;->panel:Landroid/widget/LinearLayout;\n'
-    '    if-eqz v0, :done\n'
-    '    const/16 v1, 0x8\n'
-    '    invoke-virtual {v0, v1}, Landroid/widget/LinearLayout;->setVisibility(I)V'
-)
-if keep in t:
-    t = t.replace(keep, full_hide, 1)
-    print('restored full hide on settings close')
-else:
-    print('hide branch left as-is')
-
-# Shake sound methods if missing
 if 'playShakeHit' not in t:
     if '.field private static soundPool' not in t:
         t = t.replace(
             '.field private static fpsBox:Landroid/widget/CheckBox;',
-            '.field private static fpsBox:Landroid/widget/CheckBox;\n'
-            '.field private static soundPool:Landroid/media/SoundPool;\n'
-            '.field private static shakeSoundId:I',
+            '.field private static fpsBox:Landroid/widget/CheckBox;\n.field private static soundPool:Landroid/media/SoundPool;\n.field private static shakeSoundId:I',
             1,
         )
-    methods = r'''
+    methods = """
 .method public static initShakeSound()V
     .registers 5
     sget-object v0, Lcom/studio27/melonmod/MelonResOverlay;->soundPool:Landroid/media/SoundPool;
@@ -140,21 +90,80 @@ if 'playShakeHit' not in t:
     return-void
 .end method
 
-'''
+"""
     t = t.replace(
         '.method public static native nativeSetLock60(Z)V\n.end method\n',
         '.method public static native nativeSetLock60(Z)V\n.end method\n' + methods,
         1,
     )
-    print('added shake sound methods')
+    print('added shake methods')
 
-if 'initShakeSound()V' in t and 'MelonResOverlay;->initShakeSound()V' not in t:
+if 'startUiPoller' not in t:
+    poller = """
+.method public static startUiPoller()V
+    .registers 4
+    sget-object v0, Lcom/studio27/melonmod/MelonResOverlay;->activity:Landroid/app/Activity;
+    if-eqz v0, :done
+    new-instance v1, Landroid/os/Handler;
+    invoke-static {}, Landroid/os/Looper;->getMainLooper()Landroid/os/Looper;
+    move-result-object v2
+    invoke-direct {v1, v2}, Landroid/os/Handler;-><init>(Landroid/os/Looper;)V
+    new-instance v2, Lcom/studio27/melonmod/MelonResOverlay$5;
+    invoke-direct {v2, v1}, Lcom/studio27/melonmod/MelonResOverlay$5;-><init>(Landroid/os/Handler;)V
+    const-wide/16 v3, 0x12c
+    invoke-virtual {v1, v2, v3, v4}, Landroid/os/Handler;->postDelayed(Ljava/lang/Runnable;J)Z
+    :done
+    return-void
+.end method
+
+.method public static pollUiOnce()V
+    .registers 2
+    sget-boolean v0, Lcom/studio27/melonmod/MelonResOverlay;->libLoaded:Z
+    if-nez v0, :done
+    :try_start_0
+    invoke-static {}, Lcom/studio27/melonmod/MelonResOverlay;->nativeIsUiOpen()Z
+    move-result v0
+    invoke-static {v0}, Lcom/studio27/melonmod/MelonResOverlay;->applySettingsVisibility(Z)V
+    :try_end_0
+    .catch Ljava/lang/Throwable; {:try_start_0 .. :try_end_0} :catch_0
+    goto :done
+    :catch_0
+    move-exception v0
+    :done
+    return-void
+.end method
+
+"""
+    if '.method public static getScale()F' in t:
+        t = t.replace('.method public static getScale()F', poller + '.method public static getScale()F', 1)
+    else:
+        t = t + '\n' + poller
+    print('added poller methods')
+
+marker = '    invoke-static {}, Lcom/studio27/melonmod/MelonResOverlay;->refreshBaseFromDisplay()V'
+if marker in t and 'startUiPoller' not in t[t.find('install'):t.find('install')+3000]:
     t = t.replace(
-        'invoke-static {}, Lcom/studio27/melonmod/MelonResOverlay;->ensureLib()V\n    invoke-static {}, Lcom/studio27/melonmod/MelonResOverlay;->refreshBaseFromDisplay()V',
-        'invoke-static {}, Lcom/studio27/melonmod/MelonResOverlay;->ensureLib()V\n    invoke-static {}, Lcom/studio27/melonmod/MelonResOverlay;->initShakeSound()V\n    invoke-static {}, Lcom/studio27/melonmod/MelonResOverlay;->refreshBaseFromDisplay()V',
+        marker,
+        marker + '\n    invoke-static {}, Lcom/studio27/melonmod/MelonResOverlay;->initShakeSound()V\n    invoke-static {}, Lcom/studio27/melonmod/MelonResOverlay;->startUiPoller()V',
         1,
     )
-    print('wired initShakeSound')
+    print('wired startUiPoller')
+
+if 'bringToFront' not in t:
+    old = (
+        '    const/4 v1, 0x0\n'
+        '    invoke-virtual {v0, v1}, Landroid/widget/LinearLayout;->setVisibility(I)V\n'
+        '    sget-object v0, Lcom/studio27/melonmod/MelonResOverlay;->panel:Landroid/widget/LinearLayout;'
+    )
+    new = (
+        '    const/4 v1, 0x0\n'
+        '    invoke-virtual {v0, v1}, Landroid/widget/LinearLayout;->setVisibility(I)V\n'
+        '    invoke-virtual {v0}, Landroid/widget/LinearLayout;->bringToFront()V\n'
+        '    sget-object v0, Lcom/studio27/melonmod/MelonResOverlay;->panel:Landroid/widget/LinearLayout;'
+    )
+    if old in t:
+        t = t.replace(old, new, 1)
+        print('bringToFront on show')
 
 p.write_text(t)
-print('wrote', p, 'size', p.stat().st_size)
+print('wrote overlay', p.stat().st_size)
