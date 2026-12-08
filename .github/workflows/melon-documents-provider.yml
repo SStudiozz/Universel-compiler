@@ -35,7 +35,7 @@ jobs:
           if [ -f melon-mod/jni/shake_sound.patch ]; then
             patch -p1 < melon-mod/jni/shake_sound.patch || true
           fi
-          grep -n "install_shake_sound_hook\|OFF_SET_SHAKE\|playShakeHit" melon-mod/jni/melonres.c | head || true
+          grep -n "install_pause_settings_hooks\|nativeIsUiOpen\|OFF_PAUSE" melon-mod/jni/melonres.c | head || true
 
       - uses: actions/setup-java@v4
         with:
@@ -101,7 +101,6 @@ jobs:
           mkdir -p decoded/lib/arm64-v8a decoded/lib/armeabi-v7a
           cp libmelonres-arm64.so decoded/lib/arm64-v8a/libmelonres.so
           cp libmelonres-v7a.so decoded/lib/armeabi-v7a/libmelonres.so
-          echo "libmelonres installed for arm64-v8a and armeabi-v7a (api22)"
 
       - name: Install smali mods
         run: |
@@ -114,14 +113,14 @@ jobs:
           cp melon-mod/smali/com/studio27/melonmod/MelonResOverlay\$2.smali decoded/smali/com/studio27/melonmod/
           cp melon-mod/smali/com/studio27/melonmod/MelonResOverlay\$3.smali decoded/smali/com/studio27/melonmod/
           cp melon-mod/smali/com/studio27/melonmod/MelonResOverlay\$4.smali decoded/smali/com/studio27/melonmod/
+          cp melon-mod/smali/com/studio27/melonmod/MelonResOverlay\$5.smali decoded/smali/com/studio27/melonmod/ || true
           python3 melon-mod/hook_fps_activity.py
           mkdir -p decoded/assets/melonmod
-          # impact sound for camera shake
           gdown --id 1RdTn6jtwgl0ZMJ3W9XmsOQpZJsC3eaeT -O decoded/assets/melonmod/shake_hit.mp3 \
             || gdown "https://drive.google.com/uc?id=1RdTn6jtwgl0ZMJ3W9XmsOQpZJsC3eaeT&export=download" -O decoded/assets/melonmod/shake_hit.mp3 \
             || true
           ls -la decoded/assets/melonmod/ || true
-          echo "DocumentsProvider + ResOverlay + shake sound installed"
+          grep -n "nativeIsUiOpen\|startUiPoller\|pollUiOnce" decoded/smali/com/studio27/melonmod/MelonResOverlay.smali | head || true
 
       - name: Inject provider manifest
         run: |
