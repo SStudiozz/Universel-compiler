@@ -1,66 +1,89 @@
 #!/usr/bin/env python3
-"""Patch MelonResOverlay.smali in-place for always-visible UI + shake sound."""
+"""Ensure MelonResOverlay is settings-only (hidden until PauseWindow settings opens)."""
 from pathlib import Path
 import re
 
 p = Path('melon-mod/smali/com/studio27/melonmod/MelonResOverlay.smali')
 t = p.read_text()
 
-# 1) Always show overlay at install (first GONE after setOrientation)
+# Force install() to start GONE (undo always-visible)
 t2, n = re.subn(
-    r'(invoke-virtual \{v0, v1\}, Landroid/widget/LinearLayout;->setOrientation\(I\)V\n\s*)const/16 v1, 0x8\n(\s*invoke-virtual \{v0, v1\}, Landroid/widget/LinearLayout;->setVisibility\(I\)V)',
-    r'\1const/4 v1, 0x0\n\2',
+    r'(invoke-virtual \{v0, v1\}, Landroid/widget/LinearLayout;->setOrientation\(I\)V\n\s*)const/4 v1, 0x0\n(\s*invoke-virtual \{v0, v1\}, Landroid/widget/LinearLayout;->setVisibility\(I\)V)',
+    r'\1const/16 v1, 0x8\n\2',
     t,
     count=1,
 )
 if n:
     t = t2
-    print('fixed install visibility -> VISIBLE')
+    print('install visibility forced GONE (settings-only)')
 else:
-    print('WARN: install visibility pattern not found')
+    print('install visibility ok or already GONE')
 
-# 2) Remove settingsOpen gate from togglePanel
-t2, n = re.subn(
-    r'(\.method public static togglePanel\(\)V\n\s*\.registers 3\n\s*)sget-boolean v0, Lcom/studio27/melonmod/MelonResOverlay;->settingsOpen:Z\n\s*if-nez v0, :done\n\s*',
-    r'\1',
-    t,
-    count=1,
+# Ensure togglePanel requires settingsOpen
+toggle_body_start = t.find('.method public static togglePanel()V')
+if toggle_body_start >= 0:
+    toggle_end = t.find('.end method', toggle_body_start)
+    body = t[toggle_body_start:toggle_end]
+    if 'settingsOpen:Z' not in body:
+        old = (
+            '.method public static togglePanel()V\n'
+            '    .registers 3\n'
+            '    sget-object v0, Lcom/studio27/melonmod/MelonResOverlay;->panel:Landroid/widget/LinearLayout;'
+        )
+        new = (
+            '.method public static togglePanel()V\n'
+            '    .registers 3\n'
+            '    sget-boolean v0, Lcom/studio27/melonmod/MelonResOverlay;->settingsOpen:Z\n'
+            '    if-nez v0, :done\n'
+            '    sget-object v0, Lcom/studio27/melonmod/MelonResOverlay;->panel:Landroid/widget/LinearLayout;'
+        )
+        if old in body:
+            t = t[:toggle_body_start] + body.replace(old, new, 1) + t[toggle_end:]
+            print('restored settingsOpen gate on togglePanel')
+        else:
+            print('WARN: togglePanel pattern not found for gate')
+    else:
+        print('togglePanel already gated')
+
+# Restore full hide when settings closes (overlay GONE)
+keep = (
+    '    :hide\n'
+    '    # keep tab visible; only collapse panel\n'
+    '    sget-object v0, Lcom/studio27/melonmod/MelonResOverlay;->panel:Landroid/widget/LinearLayout;\n'
+    '    if-eqz v0, :done\n'
+    '    const/16 v1, 0x8\n'
+    '    invoke-virtual {v0, v1}, Landroid/widget/LinearLayout;->setVisibility(I)V\n'
+    '    const/4 v0, 0x0\n'
+    '    sput-boolean v0, Lcom/studio27/melonmod/MelonResOverlay;->expanded:Z'
 )
-if n:
-    t = t2
-    print('removed settingsOpen gate from togglePanel')
+full_hide = (
+    '    :hide\n'
+    '    const/16 v1, 0x8\n'
+    '    invoke-virtual {v0, v1}, Landroid/widget/LinearLayout;->setVisibility(I)V\n'
+    '    const/4 v0, 0x0\n'
+    '    sput-boolean v0, Lcom/studio27/melonmod/MelonResOverlay;->expanded:Z\n'
+    '    sget-object v0, Lcom/studio27/melonmod/MelonResOverlay;->panel:Landroid/widget/LinearLayout;\n'
+    '    if-eqz v0, :done\n'
+    '    const/16 v1, 0x8\n'
+    '    invoke-virtual {v0, v1}, Landroid/widget/LinearLayout;->setVisibility(I)V'
+)
+if keep in t:
+    t = t.replace(keep, full_hide, 1)
+    print('restored full hide on settings close')
 else:
-    print('WARN: togglePanel gate not found')
+    print('hide branch left as-is')
 
-# 3) applySettingsVisibility: never hide whole overlay
-old_hide = '''    :hide
-    const/16 v1, 0x8
-    invoke-virtual {v0, v1}, Landroid/widget/LinearLayout;->setVisibility(I)V
-    const/4 v0, 0x0
-    sput-boolean v0, Lcom/studio27/melonmod/MelonResOverlay;->expanded:Z'''
-new_hide = '''    :hide
-    # keep tab visible; only collapse panel
-    sget-object v0, Lcom/studio27/melonmod/MelonResOverlay;->panel:Landroid/widget/LinearLayout;
-    if-eqz v0, :done
-    const/16 v1, 0x8
-    invoke-virtual {v0, v1}, Landroid/widget/LinearLayout;->setVisibility(I)V
-    const/4 v0, 0x0
-    sput-boolean v0, Lcom/studio27/melonmod/MelonResOverlay;->expanded:Z'''
-if old_hide in t:
-    t = t.replace(old_hide, new_hide, 1)
-    print('applySettingsVisibility keeps tab visible')
-else:
-    print('WARN: hide branch not found')
-
-# 4) Add sound fields + methods if missing
+# Shake sound methods if missing
 if 'playShakeHit' not in t:
     if '.field private static soundPool' not in t:
         t = t.replace(
             '.field private static fpsBox:Landroid/widget/CheckBox;',
-            '.field private static fpsBox:Landroid/widget/CheckBox;\n.field private static soundPool:Landroid/media/SoundPool;\n.field private static shakeSoundId:I',
+            '.field private static fpsBox:Landroid/widget/CheckBox;\n'
+            '.field private static soundPool:Landroid/media/SoundPool;\n'
+            '.field private static shakeSoundId:I',
             1,
         )
-    methods = '''
+    methods = r'''
 .method public static initShakeSound()V
     .registers 5
     sget-object v0, Lcom/studio27/melonmod/MelonResOverlay;->soundPool:Landroid/media/SoundPool;
@@ -123,15 +146,15 @@ if 'playShakeHit' not in t:
         '.method public static native nativeSetLock60(Z)V\n.end method\n' + methods,
         1,
     )
-    print('added playShakeHit + initShakeSound')
+    print('added shake sound methods')
 
-if 'initShakeSound()V' in t and 'ensureLib()V\n    invoke-static {}, Lcom/studio27/melonmod/MelonResOverlay;->initShakeSound()V' not in t:
+if 'initShakeSound()V' in t and 'MelonResOverlay;->initShakeSound()V' not in t:
     t = t.replace(
         'invoke-static {}, Lcom/studio27/melonmod/MelonResOverlay;->ensureLib()V\n    invoke-static {}, Lcom/studio27/melonmod/MelonResOverlay;->refreshBaseFromDisplay()V',
         'invoke-static {}, Lcom/studio27/melonmod/MelonResOverlay;->ensureLib()V\n    invoke-static {}, Lcom/studio27/melonmod/MelonResOverlay;->initShakeSound()V\n    invoke-static {}, Lcom/studio27/melonmod/MelonResOverlay;->refreshBaseFromDisplay()V',
         1,
     )
-    print('wired initShakeSound into install')
+    print('wired initShakeSound')
 
 p.write_text(t)
-print('wrote', p, 'bytes', p.stat().st_size)
+print('wrote', p, 'size', p.stat().st_size)
