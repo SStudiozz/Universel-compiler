@@ -1,14 +1,15 @@
 --- a/melon-mod/jni/melonres.c
 +++ b/melon-mod/jni/melonres.c
-@@ -24,6 +24,7 @@
+@@ -24,6 +24,9 @@
  static JavaVM *g_vm;
  static jclass g_overlay_class;
  static jmethodID g_set_settings_open;
 +static jmethodID g_play_shake;
++static volatile int g_ui_open;
  
  #if defined(__aarch64__)
  
-@@ -44,6 +45,15 @@
+@@ -44,6 +47,13 @@
  #define OFF_SET_TARGET_FPS      0x43B7674u
  #define OFF_HUMAN_UPDATE        0x21D0E98u
  #define OFF_HUMAN_SLOW_UPDATE   0x21CEA9Cu
@@ -19,12 +20,10 @@
 +#define OFF_PAUSE_ONDISABLE      0x209A7DCu
 +#define OFF_PAUSE_ONENABLE       0x209A604u
 +#define OFF_PAUSE_SHOW           0x209A9B4u
-+#define OFF_SLIDE_OPEN           0x2069348u
-+#define OFF_SLIDE_CLOSE          0x20693F4u
  
  #define BASE_LIMB_MUL 1.30f
  #define TALL_SCALE    1.25f
-@@ -110,6 +120,18 @@
+@@ -110,6 +120,15 @@
  static uint32_t *g_tramp_fps;
  static uint32_t *g_tramp_human_update;
  static uint32_t *g_tramp_human_slow;
@@ -36,14 +35,11 @@
 +static uint32_t *g_tramp_pw_ondisable;
 +static uint32_t *g_tramp_pw_onenable;
 +static uint32_t *g_tramp_pw_show;
-+static uint32_t *g_tramp_slide_open;
-+static uint32_t *g_tramp_slide_close;
 +static int g_pause_hooks;
-+static int g_pause_open;
  
  static void *g_mul_key[MUL_CACHE_N];
  static float g_mul_val[MUL_CACHE_N];
-@@ -208,6 +230,8 @@
+@@ -208,6 +227,8 @@
      (*env)->DeleteLocalRef(env, local);
      g_set_settings_open = (*env)->GetStaticMethodID(env, g_overlay_class,
                              "setSettingsOpen", "(Z)V");
@@ -52,7 +48,7 @@
  }
  
  /* ---- LOD cache helpers ---- */
-@@ -288,6 +312,123 @@
+@@ -288,6 +309,102 @@
          ((VoidThis_fn)g_tramp_human_slow)(thiz);
  }
  
@@ -73,8 +69,7 @@
 +
 +typedef void (*SetShake_fn)(void *thiz, float value, uint8_t isForce);
 +static void hooked_set_shake(void *thiz, float value, uint8_t isForce) {
-+    if (value > 0.02f)
-+        notify_shake_sound();
++    if (value > 0.02f) notify_shake_sound();
 +    if (g_tramp_set_shake)
 +        ((SetShake_fn)g_tramp_set_shake)(thiz, value, isForce);
 +}
@@ -91,11 +86,11 @@
 +}
 +
 +static void pause_show_ui(void) {
-+    g_pause_open = 1;
++    g_ui_open = 1;
 +    notify_settings_open(1);
 +}
 +static void pause_hide_ui(void) {
-+    g_pause_open = 0;
++    g_ui_open = 0;
 +    notify_settings_open(0);
 +}
 +
@@ -124,13 +119,6 @@
 +    if (g_tramp_pw_show) ((ShowWin_fn)g_tramp_pw_show)(thiz, info);
 +    pause_show_ui();
 +}
-+static void hooked_slide_open(void *thiz) {
-+    if (g_tramp_slide_open) ((VoidThis_fn)g_tramp_slide_open)(thiz);
-+    if (g_pause_open) notify_settings_open(1);
-+}
-+static void hooked_slide_close(void *thiz) {
-+    if (g_tramp_slide_close) ((VoidThis_fn)g_tramp_slide_close)(thiz);
-+}
 +
 +static int hook_one(void *f, void *hook, uint32_t **tramp_out) {
 +    if (!f) return -1;
@@ -144,32 +132,30 @@
 +
 +static void install_pause_settings_hooks(void) {
 +    if (g_pause_hooks) return;
-+    void *s = at_off(OFF_PAUSE_SETTINGS_CLICK);
-+    void *r = at_off(OFF_PAUSE_RESUME_CLICK);
-+    void *e = at_off(OFF_PAUSE_EXIT_CLICK);
-+    void *d = at_off(OFF_PAUSE_ONDISABLE);
++    /* Do NOT hook UISmoothSlide.Open — only 3 insns; 16-byte patch corrupts it */
++    void *s  = at_off(OFF_PAUSE_SETTINGS_CLICK);
++    void *r  = at_off(OFF_PAUSE_RESUME_CLICK);
++    void *e  = at_off(OFF_PAUSE_EXIT_CLICK);
++    void *d  = at_off(OFF_PAUSE_ONDISABLE);
 +    void *en = at_off(OFF_PAUSE_ONENABLE);
 +    void *sh = at_off(OFF_PAUSE_SHOW);
-+    void *so = at_off(OFF_SLIDE_OPEN);
-+    void *sc = at_off(OFF_SLIDE_CLOSE);
 +
-+    if (en) hook_one(en, (void *)hooked_pw_onenable, &g_tramp_pw_onenable);
-+    if (sh) hook_one(sh, (void *)hooked_pw_show, &g_tramp_pw_show);
-+    if (s)  hook_one(s,  (void *)hooked_pw_settings, &g_tramp_pw_settings);
-+    if (r)  hook_one(r,  (void *)hooked_pw_resume, &g_tramp_pw_resume);
-+    if (e)  hook_one(e,  (void *)hooked_pw_exit, &g_tramp_pw_exit);
-+    if (d)  hook_one(d,  (void *)hooked_pw_ondisable, &g_tramp_pw_ondisable);
-+    if (so) hook_one(so, (void *)hooked_slide_open, &g_tramp_slide_open);
-+    if (sc) hook_one(sc, (void *)hooked_slide_close, &g_tramp_slide_close);
++    int ok = 0;
++    if (en && hook_one(en, (void *)hooked_pw_onenable, &g_tramp_pw_onenable) == 0) ok++;
++    if (sh && hook_one(sh, (void *)hooked_pw_show, &g_tramp_pw_show) == 0) ok++;
++    if (s  && hook_one(s,  (void *)hooked_pw_settings, &g_tramp_pw_settings) == 0) ok++;
++    if (r  && hook_one(r,  (void *)hooked_pw_resume, &g_tramp_pw_resume) == 0) ok++;
++    if (e  && hook_one(e,  (void *)hooked_pw_exit, &g_tramp_pw_exit) == 0) ok++;
++    if (d  && hook_one(d,  (void *)hooked_pw_ondisable, &g_tramp_pw_ondisable) == 0) ok++;
 +
 +    g_pause_hooks = 1;
-+    LOGI("PauseWindow show/hide hooks live (Res on pause)");
++    LOGI("PauseWindow hooks installed: %d (no Slide.Open)", ok);
 +}
 +
  static void install_lod_hooks(void) {
      if (g_lod_hooks) return;
      void *u = at_off(OFF_HUMAN_UPDATE);
-@@ -489,6 +630,8 @@
+@@ -489,6 +606,8 @@
      install_settings_hooks();
      install_fps_hooks();
      install_lod_hooks();
@@ -178,3 +164,16 @@
      patch_crtd(1.0f);
  #else
      (void)env;
+@@ -510,6 +629,13 @@
+ #endif
+ }
+ 
++JNIEXPORT jboolean JNICALL
++Java_com_studio27_melonmod_MelonResOverlay_nativeIsUiOpen(JNIEnv *env, jclass clazz) {
++    (void)env; (void)clazz;
++    return g_ui_open ? JNI_TRUE : JNI_FALSE;
++}
++
+ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+     (void)reserved;
+     g_vm = vm;
