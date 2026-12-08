@@ -1,0 +1,87 @@
+--- a/melon-mod/jni/melonres.c
++++ b/melon-mod/jni/melonres.c
+@@ -24,6 +24,7 @@
+ static JavaVM *g_vm;
+ static jclass g_overlay_class;
+ static jmethodID g_set_settings_open;
++static jmethodID g_play_shake;
+ 
+ #if defined(__aarch64__)
+ 
+@@ -44,6 +45,7 @@
+ #define OFF_SET_TARGET_FPS      0x43B7674u
+ #define OFF_HUMAN_UPDATE        0x21D0E98u
+ #define OFF_HUMAN_SLOW_UPDATE   0x21CEA9Cu
++#define OFF_SET_SHAKE          0x2108528u  /* ShakeCameraControl.SetShake */
+ 
+ #define BASE_LIMB_MUL 1.30f
+ #define TALL_SCALE    1.25f
+@@ -110,6 +112,8 @@
+ static uint32_t *g_tramp_fps;
+ static uint32_t *g_tramp_human_update;
+ static uint32_t *g_tramp_human_slow;
++static uint32_t *g_tramp_set_shake;
++static int g_shake_hooks;
+ 
+ static void *g_mul_key[MUL_CACHE_N];
+ static float g_mul_val[MUL_CACHE_N];
+@@ -208,6 +212,8 @@
+     (*env)->DeleteLocalRef(env, local);
+     g_set_settings_open = (*env)->GetStaticMethodID(env, g_overlay_class,
+                             "setSettingsOpen", "(Z)V");
++    g_play_shake = (*env)->GetStaticMethodID(env, g_overlay_class,
++                            "playShakeHit", "()V");
+ }
+ 
+ /* ---- LOD cache helpers ---- */
+@@ -288,6 +294,42 @@
+         ((VoidThis_fn)g_tramp_human_slow)(thiz);
+ }
+ 
++
++static void notify_shake_sound(void) {
++    if (!g_vm || !g_overlay_class || !g_play_shake) return;
++    JNIEnv *env = NULL;
++    int need_detach = 0;
++    int rc = (*g_vm)->GetEnv(g_vm, (void **)&env, JNI_VERSION_1_6);
++    if (rc == JNI_EDETACHED) {
++        if ((*g_vm)->AttachCurrentThread(g_vm, &env, NULL) != 0) return;
++        need_detach = 1;
++    } else if (rc != JNI_OK) return;
++    (*env)->CallStaticVoidMethod(env, g_overlay_class, g_play_shake);
++    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
++    if (need_detach) (*g_vm)->DetachCurrentThread(g_vm);
++}
++
++typedef void (*SetShake_fn)(void *thiz, float value, uint8_t isForce);
++static void hooked_set_shake(void *thiz, float value, uint8_t isForce) {
++    if (value > 0.02f)
++        notify_shake_sound();
++    if (g_tramp_set_shake)
++        ((SetShake_fn)g_tramp_set_shake)(thiz, value, isForce);
++}
++
++static void install_shake_sound_hook(void) {
++    if (g_shake_hooks) return;
++    void *f = at_off(OFF_SET_SHAKE);
++    if (!f) { LOGE("SetShake resolve fail"); return; }
++    g_tramp_set_shake = make_trampoline(f);
++    if (!g_tramp_set_shake) return;
++    if (mprotect_rwx(f, 16)) return;
++    write_abs_jump((uint32_t *)f, (void *)hooked_set_shake);
++    __builtin___clear_cache((char *)f, (char *)f + 16);
++    g_shake_hooks = 1;
++    LOGI("shake sound hook live");
++}
++
+ static void install_lod_hooks(void) {
+     if (g_lod_hooks) return;
+     void *u = at_off(OFF_HUMAN_UPDATE);
+@@ -603,6 +645,7 @@
+     install_settings_hooks();
+     install_fps_hooks();
+     install_lod_hooks();
++    install_shake_sound_hook();
+     patch_crtd(1.0f);
+ #else
+     (void)env;
